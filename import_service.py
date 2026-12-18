@@ -14,6 +14,7 @@ class ImportResult:
     processed_files: int = 0
     saved_files: int = 0
     duplicate_files: int = 0
+    saved_product_records: int = 0
     review_files: int = 0
     total_companies: int = 0
     total_stored_files: int = 0
@@ -71,7 +72,7 @@ def import_documents(store, uploads, forced_company: str = "", read_pdf_text: bo
                             kind, records = extract_records(path, content)
                             if kind:
                                 store.add_document_types(document_id, ["Price" if kind == "price" else "Catalogue"])
-                            store.save_product_records(document_id, records)
+                            result.saved_product_records += store.save_product_records(document_id, records)
                             for product_record in records:
                                 row_vendor = clean_company(str(product_record.get("vendor_name") or ""))
                                 if row_vendor:

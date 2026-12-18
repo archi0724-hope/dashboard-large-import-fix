@@ -19,7 +19,7 @@ import zipfile
 import shutil
 
 import pandas as pd
-from vendor_core import (Decision, classify, clean_company, company_key, file_basename, natural_key,
+from vendor_core import (Decision, classify, clean_company, compact_company_key, company_key, file_basename, natural_key,
                           export_filename, normalize_document_types, supporting_category)
 
 DOC_COLUMNS = ["id", "company_key", "company_name", "types_json", "filename", "original_path", "stored_path", "file_hash", "uploaded_at", "source_batch", "handover", "method", "reason", "reviewed", "size_bytes"]
@@ -369,6 +369,19 @@ class Store:
                                        (name_key,)).fetchone()
                     if alias and alias["canonical_key"] in by_key:
                         candidates.add(alias["canonical_key"])
+                    compact_name = compact_company_key(name)
+                    if compact_name:
+                        candidates.update(
+                            row["company_key"] for row in vendors
+                            if compact_company_key(row["company_name"]) == compact_name
+                        )
+                        candidates.update(
+                            row["canonical_key"] for row in db.execute(
+                                "SELECT canonical_key,alias_name FROM vdd_company_aliases"
+                            ).fetchall()
+                            if row["canonical_key"] in by_key
+                            and compact_company_key(row["alias_name"]) == compact_name
+                        )
                 email_keys = {self._identity_email(incoming.get("email", "")),
                               self._identity_email(incoming.get("alternate_email", ""))} - {""}
                 gstin_key = self._identity_gstin(incoming.get("gstin", ""))
@@ -919,6 +932,22 @@ class Store:
         alias = db.execute("SELECT canonical_key FROM vdd_company_aliases WHERE alias_key=?", (key,)).fetchone()
         if alias:
             return str(alias["canonical_key"])
+        compact_key = compact_company_key(name)
+        compact_matches = {
+            row["canonical_key"] for row in db.execute(
+                "SELECT canonical_key,alias_name FROM vdd_company_aliases"
+            ).fetchall()
+            if compact_company_key(row["alias_name"]) == compact_key
+        } if compact_key else set()
+        if len(compact_matches) == 1:
+            canonical_key = next(iter(compact_matches))
+            self._record_alias(db, canonical_key, name, "Catalogue company name", 100, "Likely Match")
+            return canonical_key
+        if len(compact_matches) > 1:
+            self._queue_vendor_match(db, name, "", "Catalogue product row",
+                                     {"company_name": name},
+                                     "Company name without spacing matches multiple vendors.")
+            return ""
         scores = {}
         for row in db.execute("SELECT canonical_key,alias_name FROM vdd_company_aliases").fetchall():
             candidate_key = str(row["canonical_key"])

@@ -951,7 +951,54 @@ elif page == "Companies & documents":
 
 elif page == "Catalogue & prices":
     st.subheader("Catalogue and price records")
-    st.caption("Rows extracted from saved XLSX, XLS, CSV, TXT, PDF and DOCX files. Re-importing the same document is safe and does not duplicate rows.")
+    st.caption("Upload catalogue or price files here to extract products, identify vendors, and sync vendor details into the shared contact list. Re-importing the same document is safe.")
+    with st.form("catalogue_direct_upload", clear_on_submit=True):
+        catalogue_uploads = st.file_uploader(
+            "Upload catalogue or price sheets",
+            type=["xlsx", "xls", "csv", "pdf", "docx", "txt"],
+            accept_multiple_files=True,
+            key="catalogue_direct_upload_files",
+        )
+        forced_company = st.text_input(
+            "Company/vendor name (optional)",
+            help="Use this only when every uploaded file belongs to the same vendor. Leave blank for automatic identification.",
+            key="catalogue_direct_upload_company",
+        )
+        upload_catalogues = st.form_submit_button("Upload and integrate", type="primary")
+    st.caption("Vendor names are matched despite capitalization or missing spaces. Uncertain matches remain in Vendor contacts for verification. Upload VENDER CONTACT LIST.xlsx there to sync contact details.")
+    if upload_catalogues:
+        if not catalogue_uploads:
+            st.error("Choose at least one catalogue or price file to upload.")
+        else:
+            try:
+                with st.spinner("Extracting catalogue rows and syncing vendor profiles..."):
+                    result = import_documents(
+                        store,
+                        catalogue_uploads,
+                        forced_company=forced_company,
+                        retain_archive=False,
+                    )
+                st.session_state["catalogue_import_result"] = result.to_dict()
+                refresh(
+                    f"Catalogue upload complete: {result.saved_files} new files, "
+                    f"{result.duplicate_files} repeats, {result.saved_product_records} new product records."
+                )
+            except Exception as error:
+                st.error(str(error) if isinstance(error, ValueError) else "Catalogue upload failed. Previously saved records were retained.")
+    latest_catalogue_import = st.session_state.get("catalogue_import_result")
+    if latest_catalogue_import:
+        st.markdown("#### Latest catalogue upload")
+        st.dataframe(pd.DataFrame([{
+            "Files processed": latest_catalogue_import["processed_files"],
+            "New files": latest_catalogue_import["saved_files"],
+            "Repeated files": latest_catalogue_import["duplicate_files"],
+            "New product records": latest_catalogue_import["saved_product_records"],
+            "Review files": latest_catalogue_import["review_files"],
+            "Vendors detected": latest_catalogue_import["detected_companies"],
+        }]), hide_index=True, width="stretch")
+        if latest_catalogue_import["issues"]:
+            st.warning("Some files need attention. Saved records have been retained.")
+            show_table(pd.DataFrame(latest_catalogue_import["issues"]))
     export_signature = store.search_index_signature()
     prepared_export = st.session_state.get("catalogue_price_export")
     if st.button(

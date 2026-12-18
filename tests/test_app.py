@@ -88,6 +88,7 @@ def test_catalogue_page_displays_vendor_comparison_and_source_document(tmp_path)
     at.radio(key="page").set_value("Catalogue & prices").run()
 
     assert not at.exception
+    assert any(item.label == "Upload catalogue or price sheets" for item in at.file_uploader)
     assert at.selectbox(key="catalogue_product_detail").options
     assert any("Vendor-wise prices" in item.value for item in at.markdown)
 

@@ -101,6 +101,30 @@ def test_import_company_wise_workbook_maps_each_row_to_its_vendor(tmp_path):
     assert result.detected_companies == 2
 
 
+def test_catalogue_upload_matches_existing_vendor_despite_missing_spaces(tmp_path):
+    output = BytesIO()
+    pd.DataFrame([
+        ["Vendor Name", "Product Name", "Price"],
+        ["ACMEMEDICAL", "Surgical Gloves", 125],
+    ]).to_excel(output, index=False, header=False)
+    upload = Upload("Company_Wise_Catalogue_and_Prices.xlsx", output.getvalue())
+    store = Store(tmp_path)
+    existing = store.sync_vendor_profile({
+        "company_name": "Acme Medical", "email": "verified@acme.example",
+    }, "Verified contact list", verified=True)
+
+    result = import_documents(store, [upload], retain_archive=False)
+
+    records = store.product_records("Surgical Gloves")
+    profiles = store.vendor_profiles()
+    assert result.saved_product_records == 1
+    assert len(records) == 1
+    assert records.iloc[0].company_key == existing["company_key"]
+    assert profiles.iloc[0].company_name == "Acme Medical"
+    assert profiles.iloc[0].email == "verified@acme.example"
+    assert len(store.vendors()) == 1
+
+
 def test_catalogue_page_queries_support_exact_totals_and_bounded_rows(tmp_path):
     store = Store(tmp_path)
     payload = b"paged catalogue"

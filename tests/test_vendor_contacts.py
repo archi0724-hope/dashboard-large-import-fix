@@ -41,6 +41,19 @@ def test_contact_import_matches_variations_and_preserves_verified_details(tmp_pa
     assert store.vendor_match_queue().empty
 
 
+def test_contact_import_flags_ambiguous_names_without_spaces(tmp_path):
+    store = Store(tmp_path)
+    store.upsert_vendors(pd.DataFrame({"company_name": ["ABC Medical", "A BC Medical"]}))
+
+    outcome = store.sync_vendor_profile(
+        {"company_name": "ABCMEDICAL"}, "Catalogue extraction",
+    )
+
+    assert outcome["status"] == "review"
+    assert len(store.vendors()) == 2
+    assert len(store.vendor_match_queue()) == 1
+
+
 def test_contact_import_reads_headerless_vendor_workbook(tmp_path):
     workbook = BytesIO()
     pd.DataFrame([

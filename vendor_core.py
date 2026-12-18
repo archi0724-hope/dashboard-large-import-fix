@@ -83,6 +83,10 @@ def company_key(value: str) -> str:
     return normalize(clean_company(value))
 
 
+def compact_company_key(value: str) -> str:
+    return re.sub(r"\s+", "", company_key(value))
+
+
 def path_parts(path: str) -> tuple[str, ...]:
     path = str(path).replace("\\", "/")
     p = PurePosixPath(path)
