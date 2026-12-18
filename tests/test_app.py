@@ -64,6 +64,34 @@ def test_excel_document_preview_shows_first_sheet_as_a_table(tmp_path):
     assert any("Preview: Sheet1" in caption.value for caption in at.caption)
 
 
+def test_catalogue_page_displays_vendor_comparison_and_source_document(tmp_path):
+    store = Store(tmp_path)
+    for company, price, payload in (
+        ("Alpha Medical", 125, b"alpha catalogue"),
+        ("Beta Devices", 118, b"beta catalogue"),
+    ):
+        store.sync_vendor_profile(
+            {"company_name": company, "email": f"sales@{company.split()[0].lower()}.example"},
+            "Contact list",
+        )
+        store.save_document(
+            f"{company}/price-list.xlsx", payload,
+            classify(f"{company}/price-list.xlsx", forced_company=company),
+        )
+        document_id = store.document_id_for(f"{company}/price-list.xlsx", payload)
+        store.save_product_records(document_id, [{
+            "vendor_name": company, "product_name": "Surgical Gloves",
+            "record_type": "price", "price": price, "sku": "SG-10",
+        }])
+
+    at = app(tmp_path).run()
+    at.radio(key="page").set_value("Catalogue & prices").run()
+
+    assert not at.exception
+    assert at.selectbox(key="catalogue_product_detail").options
+    assert any("Vendor-wise price comparison" in item.value for item in at.markdown)
+
+
 def test_password_gate_and_empty_state(tmp_path):
     at=app(tmp_path)
     at.secrets['APP_PASSWORD']='unit-test-only-not-a-real-secret'
@@ -83,9 +111,12 @@ def test_vendor_and_organizer_dashboards_are_available(tmp_path):
     assert at.segmented_control(key="workspace_mode").options == ["Organizer", "Vendor"]
     assert any(item.label == "Navigate" for item in at.radio)
     assert at.radio(key="page").options == [
-        "Companies & documents", "Catalogue & prices", "Upload documents", "Uploaded ZIPs",
+        "Companies & documents", "Catalogue & prices", "Vendor contacts", "Upload documents", "Uploaded ZIPs",
         "Review files", "🤖 Vendor AI Assistant", "Data & backups",
     ]
+    at.radio(key="page").set_value("Vendor contacts").run()
+    assert not at.exception
+    assert any(item.label == "Total Vendors" for item in at.metric)
     at.segmented_control(key="workspace_mode").set_value("Organizer").run()
     assert not at.exception
     assert at.title[0].value == "Organizer Dashboard"

@@ -56,17 +56,48 @@ def test_extracts_structured_catalogue_fields_from_csv():
     assert records[0]["gst"] == 12
 
 
+def test_company_wise_catalogue_rows_include_vendor_identity():
+    output = BytesIO()
+    pd.DataFrame([
+        ["Company Name", "Product Name", "Model", "Price"],
+        ["Alpha Medical", "Surgical Gloves", "SG-10", 125],
+        ["Beta Devices", "Surgical Gloves", "SG-11", 118],
+    ]).to_excel(output, index=False, header=False)
+
+    kind, records = extract_records("Company_Wise_Catalogue_and_Prices.xlsx", output.getvalue())
+
+    assert kind == "price"
+    assert {record["vendor_name"] for record in records} == {"Alpha Medical", "Beta Devices"}
+
+
 def test_import_persists_records_and_restart_is_duplicate_safe(tmp_path):
     upload = Upload("Alpha Medical price list.xlsx", workbook_bytes())
-    first = import_documents(Store(tmp_path), [upload], forced_company="Alpha Medical", retain_archive=False)
+    store = Store(tmp_path)
+    first = import_documents(store, [upload], forced_company="Alpha Medical", retain_archive=False)
 
     assert first.saved_files == 1
-    assert len(Store(tmp_path).product_records()) == 2
-
+    assert len(store.product_records()) == 2
     second = import_documents(Store(tmp_path), [upload], forced_company="Alpha Medical", retain_archive=False)
-
     assert second.duplicate_files == 1
-    assert len(Store(tmp_path).product_records()) == 2
+    assert len(store.product_records()) == 2
+
+
+def test_import_company_wise_workbook_maps_each_row_to_its_vendor(tmp_path):
+    output = BytesIO()
+    pd.DataFrame([
+        ["Company Name", "Product Name", "Price"],
+        ["Alpha Medical", "Surgical Gloves", 125],
+        ["Beta Devices", "Surgical Gloves", 118],
+    ]).to_excel(output, index=False, header=False)
+    upload = Upload("Company_Wise_Catalogue_and_Prices.xlsx", output.getvalue())
+    store = Store(tmp_path)
+
+    result = import_documents(store, [upload], retain_archive=False)
+
+    records = store.product_records("Surgical Gloves")
+    assert set(records.company_name) == {"Alpha Medical", "Beta Devices"}
+    assert set(store.vendors().company_name) == {"Alpha Medical", "Beta Devices"}
+    assert result.detected_companies == 2
 
 
 def test_same_document_is_not_stored_twice_when_vendor_assignment_changes(tmp_path):

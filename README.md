@@ -7,6 +7,9 @@ A Streamlit dashboard for importing vendor document ZIP files, building document
 - Import vendor documents from a local ZIP file or a public Google Drive ZIP link.
 - Validate ZIP size, file count, nesting, compression ratio, and file types before import.
 - Detect vendors and document categories automatically.
+- Sync imported vendor contacts into database-backed profiles with conservative name, email, mobile and GSTIN matching.
+- Extract catalogue vendor identifiers, map company-wise product rows, compare vendor prices and review ambiguous matches.
+- Import existing vendor contact workbooks without deleting source rows; verify and export the shared contact master.
 - Review Yes/No checklist status and document-type counts.
 - Export checklist data as CSV or Excel workbooks.
 - Store local data in SQLite/filesystem or use PostgreSQL for durable hosted storage.
@@ -24,6 +27,8 @@ py -m venv .venv
 
 Open <http://127.0.0.1:8501>.
 
+Use **Vendor contacts** to import `VENDER CONTACT LIST.xlsx`. Upload company-wise catalogue and price workbooks through **Upload documents**; vendor/product associations use row company names or company-named worksheet tabs. Conflicting contact details are retained in the verification queue rather than replacing existing verified values.
+
 To enable the local password gate, set `APP_PASSWORD` before starting Streamlit:
 
 ```powershell
@@ -33,7 +38,7 @@ $env:APP_PASSWORD = "use-a-long-local-password"
 ## Test
 
 ```powershell
-python -m compileall -q app.py drive_import.py exports.py import_service.py storage.py vendor_core.py
+python -m compileall -q app.py drive_import.py exports.py import_service.py storage.py vendor_core.py vendor_contacts.py catalogue_extraction.py
 python -m pytest tests -q
 ```
 

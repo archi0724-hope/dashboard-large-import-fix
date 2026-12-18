@@ -249,7 +249,8 @@ def infer_company(path: str, known_names: Iterable[str] = (), forced_company: st
         first = min(hits, key=lambda m: m.start())
         prefix = clean_company(stem[:first.start()])
         if len(prefix) >= 3 and not is_wrapper(prefix) and not prefix.isdigit() and normalize(prefix) not in {
-            "copy", "masked", "mask", "director", "certificate", "new", "latest", "signed", "cancel", "cancelled", "canceled", "form"
+            "copy", "masked", "mask", "director", "certificate", "new", "latest", "signed", "cancel", "cancelled", "canceled", "form",
+            "company wise", "companywise", "all company", "all vendors",
         }:
             return prefix, "Company prefix in filename", " / ".join(wrappers)
     return None, "Needs company review", " / ".join(wrappers)

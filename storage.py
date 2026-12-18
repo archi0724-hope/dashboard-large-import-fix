@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from difflib import SequenceMatcher
 from pathlib import Path
 from io import BytesIO
 import hashlib
@@ -22,7 +23,10 @@ from vendor_core import (Decision, classify, clean_company, company_key, file_ba
                           export_filename, normalize_document_types, supporting_category)
 
 DOC_COLUMNS = ["id", "company_key", "company_name", "types_json", "filename", "original_path", "stored_path", "file_hash", "uploaded_at", "source_batch", "handover", "method", "reason", "reviewed", "size_bytes"]
-PRODUCT_COLUMNS = ["id", "document_id", "company_key", "company_name", "record_type", "product_name", "sku", "description", "unit", "price", "mrp", "discount", "gst", "currency", "brand", "product_category", "specification", "pack_size", "moq", "availability", "source_file", "source_sheet", "source_page", "source_row", "image_reference", "extraction_confidence", "record_hash", "extracted_at"]
+PRODUCT_COLUMNS = ["id", "document_id", "document_hash", "company_key", "company_name", "record_type", "product_name", "sku", "description", "unit", "price", "mrp", "discount", "gst", "currency", "brand", "product_category", "specification", "pack_size", "moq", "availability", "source_file", "source_sheet", "source_page", "source_row", "image_reference", "extraction_confidence", "record_hash", "extracted_at"]
+PROFILE_FIELDS = ["contact_person", "mobile", "whatsapp", "alternate_numbers", "email", "alternate_email",
+                  "full_address", "city", "state", "pin_code", "gstin", "website", "vendor_type",
+                  "product_categories"]
 
 
 def now() -> str:
@@ -89,6 +93,25 @@ class Store:
                 alias_key TEXT PRIMARY KEY, canonical_key TEXT NOT NULL, alias_name TEXT NOT NULL,
                 source TEXT NOT NULL DEFAULT '', confidence INTEGER NOT NULL DEFAULT 100,
                 status TEXT NOT NULL DEFAULT 'Confirmed', created_at TEXT NOT NULL)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS vdd_vendor_profiles (
+                company_key TEXT PRIMARY KEY, contact_person TEXT NOT NULL DEFAULT '',
+                mobile TEXT NOT NULL DEFAULT '', whatsapp TEXT NOT NULL DEFAULT '',
+                alternate_numbers TEXT NOT NULL DEFAULT '', email TEXT NOT NULL DEFAULT '',
+                alternate_email TEXT NOT NULL DEFAULT '', full_address TEXT NOT NULL DEFAULT '',
+                city TEXT NOT NULL DEFAULT '', state TEXT NOT NULL DEFAULT '',
+                pin_code TEXT NOT NULL DEFAULT '', gstin TEXT NOT NULL DEFAULT '',
+                website TEXT NOT NULL DEFAULT '', vendor_type TEXT NOT NULL DEFAULT '',
+                product_categories TEXT NOT NULL DEFAULT '', vendor_status TEXT NOT NULL DEFAULT 'Active',
+                verification_status TEXT NOT NULL DEFAULT 'New',
+                verified_fields_json TEXT NOT NULL DEFAULT '[]', source TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL)""")
+            db.execute(f"""CREATE TABLE IF NOT EXISTS vdd_vendor_match_queue (
+                id {ident}, detected_name TEXT NOT NULL DEFAULT '', candidate_company_key TEXT NOT NULL DEFAULT '',
+                source TEXT NOT NULL DEFAULT '', details_json TEXT NOT NULL DEFAULT '{{}}',
+                reason TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'Review Required',
+                created_at TEXT NOT NULL, decision TEXT NOT NULL DEFAULT '')""")
+            db.execute("CREATE INDEX IF NOT EXISTS vdd_vendor_profile_email ON vdd_vendor_profiles(email)")
+            db.execute("CREATE INDEX IF NOT EXISTS vdd_vendor_profile_gstin ON vdd_vendor_profiles(gstin)")
             db.execute(f"""CREATE TABLE IF NOT EXISTS vdd_review_queue (
                 id {ident}, detected_name TEXT NOT NULL DEFAULT '', possible_company TEXT NOT NULL DEFAULT '',
                 canonical_id TEXT NOT NULL DEFAULT '', source TEXT NOT NULL DEFAULT '', record TEXT NOT NULL DEFAULT '',
@@ -128,6 +151,8 @@ class Store:
             db.execute("CREATE TABLE IF NOT EXISTS vdd_audit (event_at TEXT NOT NULL, action TEXT NOT NULL, details TEXT NOT NULL)")
             self._ensure_canonical_ids(db)
             for row in db.execute("SELECT company_key,company_name FROM vdd_vendors").fetchall():
+                db.execute("""INSERT INTO vdd_vendor_profiles(company_key,updated_at) VALUES(?,?)
+                    ON CONFLICT(company_key) DO NOTHING""", (row["company_key"], now()))
                 self._record_alias(db, row["company_key"], row["company_name"], "Canonical company master")
         if not self.cloud:
             self.migrate_original()
@@ -229,6 +254,8 @@ class Store:
         db.execute("""INSERT INTO vdd_vendors(company_key,canonical_id,company_name,created_at,updated_at,source)
             VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(company_key) DO UPDATE SET updated_at=excluded.updated_at""",
             (key, canonical_id, name, timestamp, timestamp, source))
+        db.execute("""INSERT INTO vdd_vendor_profiles(company_key,updated_at) VALUES(?,?)
+            ON CONFLICT(company_key) DO NOTHING""", (key, timestamp))
         self._record_alias(db, key, name, source)
         return key
 
@@ -242,6 +269,293 @@ class Store:
         with self.connection() as db:
             rows = [dict(row) for row in db.execute("SELECT * FROM vdd_vendors ORDER BY lower(company_name)").fetchall()]
         return pd.DataFrame(rows, columns=["company_key", "canonical_id", "company_name", "created_at", "updated_at", "source"])
+
+    @staticmethod
+    def _identity_email(value: str) -> str:
+        return str(value or "").strip().casefold()
+
+    @staticmethod
+    def _identity_phone(value: str) -> str:
+        digits = re.sub(r"\D", "", str(value or ""))
+        return digits[2:] if len(digits) == 12 and digits.startswith("91") else digits
+
+    @staticmethod
+    def _identity_gstin(value: str) -> str:
+        return re.sub(r"\s+", "", str(value or "")).upper()
+
+    def _queue_vendor_match(self, db: Query, name: str, candidate_key: str, source: str,
+                            details: dict, reason: str) -> None:
+        db.execute("""INSERT INTO vdd_vendor_match_queue
+            (detected_name,candidate_company_key,source,details_json,reason,created_at)
+            VALUES(?,?,?,?,?,?)""",
+            (clean_company(name), candidate_key, source, json.dumps(details, ensure_ascii=False), reason, now()))
+
+    def _merge_vendor_profile(self, db: Query, old_key: str, canonical_key: str, source: str) -> None:
+        old = db.execute("SELECT * FROM vdd_vendor_profiles WHERE company_key=?", (old_key,)).fetchone()
+        if not old:
+            return
+        current = db.execute("SELECT * FROM vdd_vendor_profiles WHERE company_key=?", (canonical_key,)).fetchone()
+        if not current:
+            db.execute("UPDATE vdd_vendor_profiles SET company_key=?,updated_at=? WHERE company_key=?",
+                       (canonical_key, now(), old_key))
+            return
+        old_values, current_values = dict(old), dict(current)
+        verified = set(json.loads(current_values.get("verified_fields_json") or "[]"))
+        verified.update(json.loads(old_values.get("verified_fields_json") or "[]"))
+        updates = {}
+        conflicts = {}
+        for field in PROFILE_FIELDS:
+            prior, incoming = current_values.get(field, ""), old_values.get(field, "")
+            if not prior and incoming:
+                updates[field] = incoming
+            elif prior and incoming and str(prior).casefold() != str(incoming).casefold():
+                conflicts[field] = {"existing": prior, "incoming": incoming}
+        if conflicts:
+            self._queue_vendor_match(db, old_values.get("contact_person", ""), canonical_key, source,
+                                     {"company_key": old_key, "conflicts": conflicts},
+                                     "Conflicting contact details found while merging duplicate vendors.")
+        if updates:
+            assignments = ", ".join(f"{field}=?" for field in updates)
+            db.execute(f"UPDATE vdd_vendor_profiles SET {assignments},updated_at=? WHERE company_key=?",
+                       (*updates.values(), now(), canonical_key))
+        db.execute("""UPDATE vdd_vendor_profiles SET verified_fields_json=?,
+            verification_status=?,updated_at=? WHERE company_key=?""",
+            (json.dumps(sorted(verified)), "Verified" if verified else current_values.get("verification_status", "New"),
+             now(), canonical_key))
+        db.execute("DELETE FROM vdd_vendor_profiles WHERE company_key=?", (old_key,))
+
+    def sync_vendor_profile(self, record: dict, source: str = "catalogue extraction",
+                            verified: bool = False, target_company_key: str = "") -> dict:
+        """Append vendor details without overwriting conflicting profile information."""
+        from vendor_contacts import PROFILE_FIELDS
+
+        name = clean_company(str(record.get("company_name") or ""))
+        incoming = {}
+        for field in PROFILE_FIELDS:
+            value = record.get(field, "")
+            if isinstance(value, (list, tuple, set)):
+                value = ", ".join(str(item).strip() for item in value if str(item).strip())
+            value = re.sub(r"\s+", " ", str(value or "")).strip()
+            if value:
+                incoming[field] = value
+        for field in ("email", "alternate_email"):
+            if field in incoming:
+                incoming[field] = incoming[field].casefold()
+        if "gstin" in incoming:
+            incoming["gstin"] = self._identity_gstin(incoming["gstin"])
+        for field in ("mobile", "whatsapp"):
+            if field in incoming:
+                incoming[field] = self._identity_phone(incoming[field])
+
+        with self.connection() as db:
+            vendors = [dict(row) for row in db.execute(
+                "SELECT company_key,company_name FROM vdd_vendors").fetchall()]
+            profiles = {row["company_key"]: dict(row) for row in db.execute(
+                "SELECT * FROM vdd_vendor_profiles").fetchall()}
+            name_key = company_key(name) if name else ""
+            candidates = set()
+            by_key = {row["company_key"]: row for row in vendors}
+            if target_company_key:
+                if target_company_key not in by_key:
+                    raise ValueError("Selected vendor was not found.")
+                candidates.add(target_company_key)
+            else:
+                if name_key and name_key in by_key:
+                    candidates.add(name_key)
+                elif name_key:
+                    alias = db.execute("SELECT canonical_key FROM vdd_company_aliases WHERE alias_key=?",
+                                       (name_key,)).fetchone()
+                    if alias and alias["canonical_key"] in by_key:
+                        candidates.add(alias["canonical_key"])
+                email_keys = {self._identity_email(incoming.get("email", "")),
+                              self._identity_email(incoming.get("alternate_email", ""))} - {""}
+                gstin_key = self._identity_gstin(incoming.get("gstin", ""))
+                phone_keys = {self._identity_phone(incoming.get(field, "")) for field in ("mobile", "whatsapp")}
+                phone_keys.update(self._identity_phone(value) for value in re.split(
+                    r"[,;/|]", incoming.get("alternate_numbers", "")))
+                phone_keys.discard("")
+                for key, profile in profiles.items():
+                    existing_emails = {self._identity_email(profile.get(field, "")) for field in ("email", "alternate_email")}
+                    existing_phones = {
+                        self._identity_phone(profile.get(field, ""))
+                        for field in ("mobile", "whatsapp", "alternate_numbers")
+                    }
+                    existing_phones.update(self._identity_phone(value) for value in re.split(
+                        r"[,;/|]", profile.get("alternate_numbers", "")))
+                    if email_keys & existing_emails or (gstin_key and gstin_key == self._identity_gstin(profile.get("gstin", ""))) or phone_keys & existing_phones:
+                        candidates.add(key)
+
+                fuzzy_matches = []
+                if name and not candidates:
+                    score_by_key = {}
+                    for alias in db.execute("SELECT canonical_key,alias_name FROM vdd_company_aliases").fetchall():
+                        score = SequenceMatcher(None, company_key(name), company_key(alias["alias_name"])).ratio()
+                        if score >= 0.92 and alias["canonical_key"] in by_key:
+                            score_by_key[alias["canonical_key"]] = max(score_by_key.get(alias["canonical_key"], 0), score)
+                    fuzzy_matches = sorted(score_by_key.items(), key=lambda item: item[1], reverse=True)
+                    if fuzzy_matches and (len(fuzzy_matches) == 1 or fuzzy_matches[0][1] - fuzzy_matches[1][1] >= 0.04):
+                        candidates.add(fuzzy_matches[0][0])
+                    elif fuzzy_matches:
+                        self._queue_vendor_match(db, name, "", source, incoming,
+                                                 "Similar company names match more than one vendor.")
+                        return {"status": "review", "company_key": "", "reason": "Ambiguous company name"}
+
+            if not target_company_key and name and name_key not in by_key and len(candidates) == 1:
+                    matched_key = next(iter(candidates))
+                    score = SequenceMatcher(None, name_key, company_key(by_key[matched_key]["company_name"])).ratio()
+                    if score < 0.45:
+                        self._queue_vendor_match(db, name, matched_key, source, incoming,
+                                                 "Contact identifiers match a vendor with a conflicting company name.")
+                        return {"status": "review", "company_key": matched_key, "reason": "Company name conflicts with contact match"}
+            if len(candidates) > 1:
+                self._queue_vendor_match(db, name, "", source, incoming,
+                                         "Company name and contact identifiers point to different vendors.")
+                return {"status": "review", "company_key": "", "reason": "Conflicting identity evidence"}
+
+            created = False
+            if candidates:
+                key = next(iter(candidates))
+            elif name:
+                created = name_key not in by_key
+                key = self._upsert_vendor(db, name, "catalogue" if "catalogue" in source.casefold() else "contact import")
+            else:
+                self._queue_vendor_match(db, "", "", source, incoming,
+                                         "Contact details were found but no reliable company name was identified.")
+                return {"status": "review", "company_key": "", "reason": "Missing company name"}
+
+            vendor = by_key.get(key)
+            canonical_name = vendor["company_name"] if vendor else name
+            profile = db.execute("SELECT * FROM vdd_vendor_profiles WHERE company_key=?", (key,)).fetchone()
+            if not profile:
+                db.execute("INSERT INTO vdd_vendor_profiles(company_key,updated_at) VALUES(?,?)", (key, now()))
+                profile = db.execute("SELECT * FROM vdd_vendor_profiles WHERE company_key=?", (key,)).fetchone()
+            values = dict(profile)
+            verified_fields = set(json.loads(values.get("verified_fields_json") or "[]"))
+            updates = {}
+            conflicts = {}
+            for field, value in incoming.items():
+                current = str(values.get(field) or "")
+                if not current or current.casefold() == value.casefold() or verified:
+                    updates[field] = value
+                    if verified:
+                        verified_fields.add(field)
+                elif field in verified_fields:
+                    conflicts[field] = {"verified": current, "incoming": value}
+                else:
+                    conflicts[field] = {"existing": current, "incoming": value}
+            if updates:
+                updates["source"] = source[:500]
+                updates["verified_fields_json"] = json.dumps(sorted(verified_fields))
+                updates["verification_status"] = "Verified" if verified_fields else values.get("verification_status", "New")
+                updates["updated_at"] = now()
+                assignments = ", ".join(f"{field}=?" for field in updates)
+                db.execute(f"UPDATE vdd_vendor_profiles SET {assignments} WHERE company_key=?",
+                           (*updates.values(), key))
+                db.execute("UPDATE vdd_vendors SET updated_at=? WHERE company_key=?", (now(), key))
+            if conflicts:
+                self._queue_vendor_match(db, name or canonical_name, key, source,
+                                         {"incoming": incoming, "conflicts": conflicts},
+                                         "Conflicting vendor contact details require verification.")
+            if name and name_key != key and candidates:
+                self._record_alias(db, key, name, source, 95, "Likely Match")
+            return {"status": "created" if created else "updated", "company_key": key,
+                    "company_name": canonical_name, "conflicts": len(conflicts)}
+
+    def resolve_vendor_contact_review(self, queue_id: int, target_company_key: str) -> dict:
+        with self.connection() as db:
+            row = db.execute("""SELECT * FROM vdd_vendor_match_queue
+                WHERE id=? AND status='Review Required'""", (int(queue_id),)).fetchone()
+            if not row:
+                raise ValueError("Vendor review record was not found.")
+            vendor = db.execute("SELECT company_name FROM vdd_vendors WHERE company_key=?",
+                                (target_company_key,)).fetchone()
+            if not vendor:
+                raise ValueError("Selected vendor was not found.")
+            details = json.loads(row["details_json"])
+            record = details.get("incoming", details)
+            if not isinstance(record, dict):
+                raise ValueError("Vendor review record has invalid details.")
+            record["company_name"] = vendor["company_name"]
+        result = self.sync_vendor_profile(record, f"Manual verification: {row['source']}", True, target_company_key)
+        if result["status"] == "review":
+            raise ValueError("Manual vendor verification remained ambiguous; no record was changed.")
+        with self.connection() as db:
+            db.execute("""UPDATE vdd_vendor_match_queue SET status='Verified',decision=?,candidate_company_key=?
+                WHERE id=?""", (target_company_key, target_company_key, int(queue_id)))
+        return result
+
+    def import_vendor_contacts(self, frame: pd.DataFrame, source: str = "Vendor contact workbook") -> dict:
+        results = {"created": 0, "updated": 0, "review": 0, "conflicts": 0}
+        for record in frame.to_dict(orient="records"):
+            outcome = self.sync_vendor_profile(record, source)
+            results[outcome["status"]] += 1
+            results["conflicts"] += int(outcome.get("conflicts", 0) > 0)
+        self.log_event("Vendor contacts imported", {"source": source, **results})
+        return results
+
+    def vendor_profiles(self) -> pd.DataFrame:
+        columns = ["company_key", "canonical_id", "company_name", "created_at", "updated_at",
+                   *PROFILE_FIELDS, "vendor_status", "verification_status", "verified_fields_json",
+                   "source", "profile_updated_at", "product_count", "catalogue_count"]
+        with self.connection() as db:
+            rows = [dict(row) for row in db.execute("""SELECT v.company_key,v.canonical_id,v.company_name,
+                    v.created_at,v.updated_at,p.contact_person,p.mobile,p.whatsapp,p.alternate_numbers,
+                    p.email,p.alternate_email,p.full_address,p.city,p.state,p.pin_code,p.gstin,p.website,
+                    p.vendor_type,p.product_categories,p.vendor_status,p.verification_status,
+                    p.verified_fields_json,p.source,p.updated_at AS profile_updated_at,
+                    (SELECT COUNT(*) FROM vdd_product_records r WHERE r.company_key=v.company_key) AS product_count,
+                    (SELECT COUNT(DISTINCT r.document_id) FROM vdd_product_records r
+                        WHERE r.company_key=v.company_key) AS catalogue_count
+                FROM vdd_vendors v LEFT JOIN vdd_vendor_profiles p ON p.company_key=v.company_key
+                ORDER BY lower(v.company_name)""").fetchall()]
+        frame = pd.DataFrame(rows)
+        for column in columns:
+            if column not in frame:
+                frame[column] = ""
+        return frame[columns]
+
+    def vendor_match_queue(self) -> pd.DataFrame:
+        with self.connection() as db:
+            rows = [dict(row) for row in db.execute("""SELECT * FROM vdd_vendor_match_queue
+                WHERE status='Review Required' ORDER BY created_at DESC""").fetchall()]
+        return pd.DataFrame(rows, columns=["id", "detected_name", "candidate_company_key", "source",
+                                           "details_json", "reason", "status", "created_at", "decision"])
+
+    def vendor_dashboard_counts(self) -> dict:
+        profiles = self.vendor_profiles()
+        queue = self.vendor_match_queue()
+        products = self.product_records()
+        contact_columns = ["contact_person", "mobile", "email"]
+        if profiles.empty:
+            without_contact = without_products = verified = new = 0
+        else:
+            without_contact = int(profiles[contact_columns].fillna("").eq("").all(axis=1).sum())
+            without_products = int((profiles.product_count == 0).sum())
+            verified = int((profiles.verification_status == "Verified").sum())
+            cutoff = datetime.now(timezone.utc).timestamp() - 30 * 24 * 60 * 60
+            new = sum(
+                1 for value in profiles.created_at
+                if value and datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp() >= cutoff
+            )
+        unmatched = int((products.company_key.fillna("").eq("") | ~products.company_key.isin(
+            profiles.company_key if not profiles.empty else [])).sum()) if not products.empty else 0
+        recent = profiles.sort_values("profile_updated_at", ascending=False).head(5) if not profiles.empty else profiles
+        return {
+            "total_vendors": len(profiles), "verified_vendors": verified, "new_vendors": new,
+            "vendors_without_contact": without_contact, "vendors_without_products": without_products,
+            "duplicate_alerts": len(queue), "unmatched_catalogue_records": unmatched,
+            "recently_updated": recent[["company_name", "profile_updated_at"]].to_dict("records")
+                if not recent.empty else [],
+        }
+
+    def set_vendor_status(self, company_key_value: str, status: str) -> None:
+        if status not in {"Active", "Inactive"}:
+            raise ValueError("Vendor status must be Active or Inactive.")
+        with self.connection() as db:
+            cursor = db.execute("UPDATE vdd_vendor_profiles SET vendor_status=?,updated_at=? WHERE company_key=?",
+                                (status, now(), company_key_value))
+            if cursor.rowcount == 0:
+                raise ValueError("Vendor profile not found.")
 
     def merge_duplicate_companies(self) -> dict:
         """Merge existing vendor rows that normalize to the same company key."""
@@ -288,6 +602,7 @@ class Store:
                             )
                             db.execute("UPDATE vdd_product_records SET company_key=?,company_name=? WHERE document_id=?",
                                        (canonical_key, canonical_name, document["id"]))
+                    self._merge_vendor_profile(db, old_key, canonical_key, "Duplicate company merge")
                     db.execute("DELETE FROM vdd_vendors WHERE company_key=?", (old_key,))
                     merged_companies += 1
                 db.execute(
@@ -336,6 +651,7 @@ class Store:
                                    (canonical_key, canonical_name, document["id"]))
                         db.execute("UPDATE vdd_product_records SET company_key=?,company_name=? WHERE document_id=?",
                                    (canonical_key, canonical_name, document["id"]))
+                self._merge_vendor_profile(db, old_key, canonical_key, "Named company merge")
                 db.execute("DELETE FROM vdd_vendors WHERE company_key=?", (old_key,))
                 merged_companies += 1
             db.execute("UPDATE vdd_vendors SET company_name=?,updated_at=? WHERE company_key=?",
@@ -538,14 +854,29 @@ class Store:
             if not document:
                 raise ValueError("Document not found for extracted records.")
             saved = 0
+            vendor_keys = {company_key(document["company_name"]): document["company_key"]} if document["company_name"] else {}
             for record in records:
                 digest = record_hash(record)
+                vendor_name = clean_company(str(record.get("vendor_name") or document["company_name"] or ""))
+                vendor_name_key = company_key(vendor_name)
+                if not vendor_name_key:
+                    vendor_key = ""
+                elif vendor_name_key not in vendor_keys:
+                    vendor_keys[vendor_name_key] = self._resolve_catalogue_vendor(db, vendor_name)
+                    vendor_key = vendor_keys[vendor_name_key]
+                else:
+                    vendor_key = vendor_keys[vendor_name_key]
+                if vendor_key:
+                    canonical_vendor = db.execute("SELECT company_name FROM vdd_vendors WHERE company_key=?",
+                                                  (vendor_key,)).fetchone()
+                    if canonical_vendor:
+                        vendor_name = canonical_vendor["company_name"]
                 cursor = db.execute("""INSERT INTO vdd_product_records
                     (document_id,company_key,company_name,record_type,product_name,sku,description,unit,price,mrp,discount,gst,currency,
                      brand,product_category,specification,pack_size,moq,availability,source_file,source_sheet,source_page,source_row,image_reference,
                      extraction_confidence,record_hash,extracted_at)
                     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(document_id,record_hash) DO NOTHING""",
-                    (int(document_id), document["company_key"], document["company_name"], record.get("record_type", "catalogue"),
+                    (int(document_id), vendor_key, vendor_name, record.get("record_type", "catalogue"),
                      record.get("product_name", ""), record.get("sku", ""), record.get("description", ""),
                      record.get("unit", ""), record.get("price"), record.get("mrp"), record.get("discount"), record.get("gst"),
                      record.get("currency", ""), record.get("brand", ""), record.get("product_category", ""),
@@ -555,12 +886,49 @@ class Store:
                      int(record.get("source_row") or 0), record.get("image_reference", ""),
                      record.get("extraction_confidence", "high"), digest, now()))
                 saved += int(cursor.rowcount > 0)
+                category = str(record.get("product_category") or "").strip()
+                if category and vendor_key:
+                    profile = db.execute(
+                        "SELECT product_categories,verified_fields_json FROM vdd_vendor_profiles WHERE company_key=?",
+                        (vendor_key,),
+                    ).fetchone()
+                    if profile and "product_categories" not in set(json.loads(profile["verified_fields_json"] or "[]")):
+                        categories = [value.strip() for value in str(profile["product_categories"] or "").split(",") if value.strip()]
+                        if category.casefold() not in {value.casefold() for value in categories}:
+                            categories.append(category)
+                            db.execute("UPDATE vdd_vendor_profiles SET product_categories=?,updated_at=? WHERE company_key=?",
+                                       (", ".join(categories), now(), vendor_key))
         return saved
 
     @staticmethod
     def _document_filename(db: Query, document_id: int) -> str:
         row = db.execute("SELECT filename FROM vdd_documents WHERE id=?", (int(document_id),)).fetchone()
         return str(row["filename"]) if row else ""
+
+    def _resolve_catalogue_vendor(self, db: Query, name: str) -> str:
+        key = company_key(name)
+        vendor = db.execute("SELECT company_key FROM vdd_vendors WHERE company_key=?", (key,)).fetchone()
+        if vendor:
+            return key
+        alias = db.execute("SELECT canonical_key FROM vdd_company_aliases WHERE alias_key=?", (key,)).fetchone()
+        if alias:
+            return str(alias["canonical_key"])
+        scores = {}
+        for row in db.execute("SELECT canonical_key,alias_name FROM vdd_company_aliases").fetchall():
+            candidate_key = str(row["canonical_key"])
+            score = SequenceMatcher(None, key, company_key(row["alias_name"])).ratio()
+            if score >= 0.92:
+                scores[candidate_key] = max(scores.get(candidate_key, 0), score)
+        ranked = sorted(scores.items(), key=lambda item: item[1], reverse=True)
+        if ranked:
+            if len(ranked) > 1 and ranked[0][1] - ranked[1][1] < 0.04:
+                self._queue_vendor_match(db, name, ranked[0][0], "Catalogue product row",
+                                         {"company_name": name},
+                                         "Catalogue company name has multiple similar vendor matches.")
+                return ""
+            self._record_alias(db, ranked[0][0], name, "Catalogue company name", 92, "Likely Match")
+            return ranked[0][0]
+        return self._upsert_vendor(db, name, "catalogue row")
 
     def add_document_types(self, document_id: int, types: list[str]):
         if not types:
@@ -573,12 +941,13 @@ class Store:
                            (json.dumps(merged), "Catalogue/price-list classification from filename and extracted content.", int(document_id)))
 
     def product_records(self, query: str = "", record_type: str = "") -> pd.DataFrame:
-        sql = """SELECT p.*, COALESCE(NULLIF(p.source_file, ''), d.filename) AS source_file
+        sql = """SELECT p.*, COALESCE(NULLIF(p.source_file, ''), d.filename) AS source_file,
+            d.file_hash AS document_hash
             FROM vdd_product_records p
             LEFT JOIN vdd_documents d ON d.id=p.document_id"""
         clauses, params = [], []
         if query.strip():
-            clauses.append("(lower(product_name) LIKE ? OR lower(sku) LIKE ? OR lower(description) LIKE ? OR lower(company_name) LIKE ?)")
+            clauses.append("(lower(p.product_name) LIKE ? OR lower(p.sku) LIKE ? OR lower(p.description) LIKE ? OR lower(p.company_name) LIKE ?)")
             term = f"%{query.casefold().strip()}%"
             params.extend([term, term, term, term])
         if record_type:
@@ -600,9 +969,12 @@ class Store:
                     (SELECT COUNT(*) FROM vdd_documents) AS documents,
                     (SELECT COUNT(*) FROM vdd_product_records) AS products,
                     (SELECT COALESCE(MAX(uploaded_at), '') FROM vdd_documents) AS latest_document,
-                    (SELECT COALESCE(MAX(extracted_at), '') FROM vdd_product_records) AS latest_product
+                    (SELECT COALESCE(MAX(extracted_at), '') FROM vdd_product_records) AS latest_product,
+                    (SELECT COALESCE(MAX(updated_at), '') FROM vdd_vendor_profiles) AS latest_vendor_profile
             """).fetchone()
-        return tuple(row[key] for key in ("vendors", "documents", "products", "latest_document", "latest_product"))
+        return tuple(row[key] for key in (
+            "vendors", "documents", "products", "latest_document", "latest_product", "latest_vendor_profile",
+        ))
 
     def backfill_product_records(self) -> int:
         """Extract records for documents imported before catalogue extraction existed."""
@@ -700,11 +1072,14 @@ class Store:
                     self._upsert_vendor(db, name, "Recovered from document filename")
                 db.execute("UPDATE vdd_documents SET company_key=?, company_name=?, method=?, reason=? WHERE id=?",
                            (key, name, decision.method, decision.reason, row["id"]))
-                db.execute("UPDATE vdd_product_records SET company_key=?, company_name=? WHERE document_id=?",
-                           (key, name, row["id"]))
+                db.execute("""UPDATE vdd_product_records SET company_key=?, company_name=?
+                    WHERE document_id=? AND company_key=''""", (key, name, row["id"]))
             changed += int(bool(name))
         with self.connection() as db:
-            db.execute("DELETE FROM vdd_vendors WHERE company_key NOT IN (SELECT DISTINCT company_key FROM vdd_documents WHERE company_key<>'')")
+            db.execute("""DELETE FROM vdd_vendors WHERE company_key=?
+                AND company_key NOT IN (SELECT DISTINCT company_key FROM vdd_documents WHERE company_key<>'')""",
+                (placeholder_key,))
+            db.execute("DELETE FROM vdd_vendor_profiles WHERE company_key NOT IN (SELECT company_key FROM vdd_vendors)")
             db.execute("INSERT INTO vdd_audit VALUES(?,?,?)", (now(), "Vendor classification repaired", json.dumps({"changed": changed, "unresolved": unresolved})))
         return {"changed": changed, "unresolved": unresolved}
 
@@ -736,7 +1111,8 @@ class Store:
             self._upsert_vendor(db, name)
             db.execute("UPDATE vdd_documents SET company_key=?,company_name=?,types_json=?,reviewed=1,method='Reviewed',reason=? WHERE id=?",
                        (key, name, json.dumps(types), note or "Manually reviewed classification; validity not verified.", int(document_id)))
-            db.execute("UPDATE vdd_product_records SET company_key=?,company_name=? WHERE document_id=?", (key, name, int(document_id)))
+            db.execute("""UPDATE vdd_product_records SET company_key=?,company_name=?
+                WHERE document_id=? AND company_key=''""", (key, name, int(document_id)))
             db.execute("INSERT INTO vdd_audit VALUES(?,?,?)", (now(), "Classification correction", json.dumps({"id": int(document_id), "old_company": old["company_name"], "company": name, "types": types})))
 
     def company_zip(self, company: str, docs: pd.DataFrame) -> bytes:
@@ -769,10 +1145,14 @@ class Store:
 
     def _snapshot(self, db) -> bytes:
         vendors = [dict(r) for r in db.execute("SELECT * FROM vdd_vendors ORDER BY company_key").fetchall()]
+        vendor_profiles = [dict(r) for r in db.execute("SELECT * FROM vdd_vendor_profiles ORDER BY company_key").fetchall()]
+        vendor_match_queue = [dict(r) for r in db.execute("SELECT * FROM vdd_vendor_match_queue ORDER BY id").fetchall()]
         aliases = [dict(r) for r in db.execute("SELECT * FROM vdd_company_aliases ORDER BY alias_key").fetchall()]
         documents = [dict(r) for r in db.execute("SELECT * FROM vdd_documents ORDER BY id").fetchall()]
         uploads = [dict(r) for r in db.execute("SELECT * FROM vdd_upload_archives ORDER BY last_uploaded_at").fetchall()]
-        manifest = {"format": "vendor-dashboard-backup-v3", "created_at": now(), "vendors": vendors, "aliases": aliases, "documents": [], "uploads": []}
+        manifest = {"format": "vendor-dashboard-backup-v3", "created_at": now(), "vendors": vendors,
+                    "vendor_profiles": vendor_profiles, "vendor_match_queue": vendor_match_queue,
+                    "aliases": aliases, "documents": [], "uploads": []}
         out = BytesIO()
         with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as archive:
             written = set()
@@ -827,6 +1207,8 @@ class Store:
                 tables = {r["name"] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
             counts = {
                 "companies": int(db.execute("SELECT COUNT(*) AS n FROM vdd_vendors").fetchone()["n"]),
+                "vendor_profiles": int(db.execute("SELECT COUNT(*) AS n FROM vdd_vendor_profiles").fetchone()["n"]),
+                "vendor_match_queue": int(db.execute("SELECT COUNT(*) AS n FROM vdd_vendor_match_queue").fetchone()["n"]),
                 "documents": int(db.execute("SELECT COUNT(*) AS n FROM vdd_documents").fetchone()["n"]),
                 "product_records": int(db.execute("SELECT COUNT(*) AS n FROM vdd_product_records").fetchone()["n"]),
                 "history": int(db.execute("SELECT COUNT(*) AS n FROM vdd_audit").fetchone()["n"]),
@@ -864,12 +1246,14 @@ class Store:
         # First clear all database-backed user data in one transaction.
         with self.connection() as db:
             if self.cloud:
-                db.execute("LOCK TABLE vdd_documents, vdd_product_records, vdd_vendors, vdd_audit, vdd_backups, vdd_upload_archives IN ACCESS EXCLUSIVE MODE")
+                db.execute("LOCK TABLE vdd_documents, vdd_product_records, vdd_vendors, vdd_vendor_profiles, vdd_vendor_match_queue, vdd_audit, vdd_backups, vdd_upload_archives IN ACCESS EXCLUSIVE MODE")
             else:
                 db.execute("BEGIN IMMEDIATE")
 
             db.execute("DELETE FROM vdd_documents")
             db.execute("DELETE FROM vdd_product_records")
+            db.execute("DELETE FROM vdd_vendor_profiles")
+            db.execute("DELETE FROM vdd_vendor_match_queue")
             db.execute("DELETE FROM vdd_vendors")
             db.execute("DELETE FROM vdd_company_aliases")
             db.execute("DELETE FROM vdd_review_queue")
@@ -966,6 +1350,55 @@ class Store:
                 for row in manifest["vendors"]:
                     if row.get("canonical_id"):
                         db.execute("UPDATE vdd_vendors SET canonical_id=? WHERE company_key=?", (row["canonical_id"], row["company_key"]))
+        for row in manifest.get("vendor_profiles", []):
+            key = row.get("company_key", "")
+            if not key:
+                continue
+            with self.connection() as db:
+                existing = db.execute("SELECT * FROM vdd_vendor_profiles WHERE company_key=?", (key,)).fetchone()
+                if not existing:
+                    continue
+                current = dict(existing)
+                updates = {}
+                for field in PROFILE_FIELDS:
+                    value = str(row.get(field) or "")
+                    if value and not current.get(field):
+                        updates[field] = value
+                verified_fields = set(json.loads(current.get("verified_fields_json") or "[]"))
+                verified_fields.update(field for field in json.loads(row.get("verified_fields_json") or "[]")
+                                       if field in PROFILE_FIELDS)
+                updates["verified_fields_json"] = json.dumps(sorted(verified_fields))
+                if verified_fields:
+                    updates["verification_status"] = "Verified"
+                if row.get("vendor_status") in {"Active", "Inactive"}:
+                    updates["vendor_status"] = row["vendor_status"]
+                updates["source"] = current.get("source") or str(row.get("source") or "Backup restore")
+                updates["updated_at"] = now()
+                assignments = ", ".join(f"{field}=?" for field in updates)
+                db.execute(f"UPDATE vdd_vendor_profiles SET {assignments} WHERE company_key=?",
+                           (*updates.values(), key))
+        for row in manifest.get("vendor_match_queue", []):
+            if row.get("status", "Review Required") != "Review Required":
+                continue
+            details_json = row.get("details_json", "{}")
+            try:
+                details = json.loads(details_json)
+            except (TypeError, json.JSONDecodeError):
+                continue
+            if not isinstance(details, dict):
+                continue
+            with self.connection() as db:
+                duplicate = db.execute("""SELECT id FROM vdd_vendor_match_queue
+                    WHERE source=? AND details_json=? AND status='Review Required'""",
+                    (str(row.get("source") or ""), details_json)).fetchone()
+                if not duplicate:
+                    db.execute("""INSERT INTO vdd_vendor_match_queue
+                        (detected_name,candidate_company_key,source,details_json,reason,status,created_at,decision)
+                        VALUES(?,?,?,?,?,?,?,?)""",
+                        (str(row.get("detected_name") or ""), str(row.get("candidate_company_key") or ""),
+                         str(row.get("source") or "Backup restore"), details_json,
+                         str(row.get("reason") or ""), "Review Required",
+                         str(row.get("created_at") or now()), str(row.get("decision") or "")))
         for row in manifest.get("aliases", []):
             with self.connection() as db:
                 self._record_alias(db, row["canonical_key"], row["alias_name"], row.get("source", "Backup restore"), int(row.get("confidence", 100)), row.get("status", "Confirmed"))
