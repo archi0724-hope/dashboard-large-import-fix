@@ -13,6 +13,7 @@ import pandas as pd
 
 
 HEADER_ALIASES = {
+    "vendor_name": ("company name", "company", "vendor name", "vendor", "vender", "supplier name", "supplier", "manufacturer"),
     "product_name": ("product", "item", "description", "name", "particular"),
     "sku": ("sku", "code", "model", "item code", "product code"),
     "price": ("price", "rate", "mrp", "amount", "cost"),
@@ -95,6 +96,14 @@ def _frame_records(frame: pd.DataFrame, filename: str, sheet: str, kind: str, pa
     price_column = find_column(HEADER_ALIASES["price"])
     unit_column = find_column(HEADER_ALIASES["unit"])
     field_columns = {field: find_column(aliases) for field, aliases in HEADER_ALIASES.items()}
+    vendor_column = field_columns["vendor_name"]
+    sheet_vendor = sheet.strip()
+    if sheet_vendor.casefold() in {
+        "all catalogue & prices", "all catalogue and prices", "company wise catalogue and prices",
+        "company_wise_catalogue_and_prices", "sheet1", "products", "product list", "catalogue",
+        "catalog", "price list", "prices", "contact list", "vendors", "vendor list",
+    }:
+        sheet_vendor = ""
     records = []
     for row_number, (_, row) in enumerate(frame.iterrows(), header + 2):
         values = {_text(key): _text(value) for key, value in row.items() if _text(value)}
@@ -118,6 +127,7 @@ def _frame_records(frame: pd.DataFrame, filename: str, sheet: str, kind: str, pa
         else:
             kind_for_row = kind
         records.append({
+            "vendor_name": (_text(row.get(vendor_column, "")) if vendor_column else sheet_vendor)[:300],
             "record_type": kind_for_row,
             "product_name": product[:500],
             "sku": (_text(row.get(sku_column, "")) if sku_column else "")[:200],

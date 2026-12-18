@@ -26,6 +26,7 @@ from drive_import import DiskUpload, download_drive_zip
 import storage as storage_module
 from vendor_core import (ALLOWED_EXTENSIONS, DOCUMENT_TYPES, build_checklist, dashboard_counts,
                          export_filename, filter_checklist, read_vendor_file, supporting_category)
+from vendor_contacts import read_vendor_contacts
 
 # Streamlit can retain imported modules during a hot reload. Refresh an older
 # export or Store class once so the app starts without a manual restart.
@@ -285,22 +286,29 @@ def vendor_ai_index(store) -> list[dict]:
             len(products),
             str(documents.uploaded_at.max()) if not documents.empty else "",
             str(products.extracted_at.max()) if not products.empty and "extracted_at" in products else "",
+            "",
         )
     cached = st.session_state.get("vendor_ai_index_cache")
     if cached and cached.get("signature") == signature:
         return cached["index"]
     index = []
     vendors = store.vendors()
+    profiles = store.vendor_profiles().set_index("company_key")
     for _, vendor in vendors.iterrows():
         company = str(vendor.get("company_name") or "").strip()
         if not company:
             continue
+        profile = profiles.loc[vendor.company_key] if vendor.company_key in profiles.index else {}
+        contact_details = " ".join(
+            str(value) for field in ("contact_person", "mobile", "whatsapp", "email", "gstin", "city", "state")
+            if (value := profile.get(field, "")) is not None and not pd.isna(value)
+        )
         index.append({
             "title": company,
             "source": "Vendor master",
             "priority": 0,
             "score_hint": 30,
-            "text": f"{company} vendor supplier company manufacturer dealer contact details",
+            "text": f"{company} vendor supplier company manufacturer dealer contact details {contact_details}",
             "vendor": company,
             "source_file": "Vendor master",
         })
@@ -613,7 +621,7 @@ def execute_delete_all_data():
         st.session_state["view_cleared"] = False
         st.session_state["pending_page"] = "Companies & documents"
         st.session_state["reset_completed"] = True
-        st.session_state["notice"] = "Delete All Data complete. Companies, documents, history, backups and uploaded ZIP files are empty. All four counters are 0."
+        st.session_state["notice"] = "Delete All Data complete. Vendor profiles, companies, documents, history, backups and uploaded ZIP files are empty. All counters are 0."
         st.session_state.pop("reset_error", None)
         for key in list(st.session_state):
             if key in {"last_upload", "expected_count", "company_search", "company_selection", "status_filter", "uploaded_zip_selection"} or str(key).startswith(("export_", "zip_", "backup_download")):
@@ -668,11 +676,12 @@ with st.sidebar:
             "Download Excel files and one-shot ZIP exports",
         ]
     else:
-        navigation = ["Companies & documents", "Catalogue & prices", "Upload documents", "Uploaded ZIPs", "Review files", "🤖 Vendor AI Assistant", "Data & backups"]
+        navigation = ["Companies & documents", "Catalogue & prices", "Vendor contacts", "Upload documents", "Uploaded ZIPs", "Review files", "🤖 Vendor AI Assistant", "Data & backups"]
         page_map = {item: item for item in navigation}
         captions = [
             "Yes / No checklist + company downloads",
             "Extracted products and prices",
+            "Vendor contact profiles, import and verification",
             "Add a new vendor batch",
             "Original ZIP uploads saved here",
             "Only files that need correction",
@@ -962,10 +971,14 @@ elif page == "Catalogue & prices":
     if records.empty:
         st.info("No extracted catalogue or price rows match this search yet.")
     else:
+        profile_frame = store.vendor_profiles().set_index("company_key")
+        records["vendor_email"] = records.company_key.map(profile_frame.email).fillna("")
+        records["vendor_mobile"] = records.company_key.map(profile_frame.mobile).fillna("")
         product_display_columns = [
             "company_name", "record_type", "product_name", "sku", "brand", "specification",
             "pack_size", "unit", "price", "mrp", "gst", "currency", "source_file",
-            "source_sheet", "source_page", "extraction_confidence",
+            "source_sheet", "source_page", "extraction_confidence", "vendor_mobile",
+            "vendor_email", "extracted_at",
         ]
         # Keep legacy product rows visible while a hot-reloaded Store/schema catches up.
         records = records.reindex(columns=list(dict.fromkeys([*records.columns, *product_display_columns])), fill_value="")
@@ -974,8 +987,234 @@ elif page == "Catalogue & prices":
             "brand": "Brand", "specification": "Specification", "pack_size": "Pack", "unit": "Unit",
             "price": "Price", "mrp": "MRP", "gst": "GST", "currency": "Currency", "source_file": "Source file",
             "source_sheet": "Sheet", "source_page": "Page", "extraction_confidence": "Confidence",
+            "vendor_mobile": "Vendor mobile", "vendor_email": "Vendor email", "extracted_at": "Last price update",
         })
         show_table(display)
+        priced = records[pd.to_numeric(records.price, errors="coerce").notna()].copy()
+        if not priced.empty:
+            priced["price"] = pd.to_numeric(priced.price, errors="coerce")
+            comparison = priced.groupby(["product_name", "sku"], dropna=False).agg(
+                Vendors=("company_name", "nunique"),
+                Lowest_Price=("price", "min"),
+                Highest_Price=("price", "max"),
+                Vendor_Names=("company_name", lambda names: ", ".join(sorted(set(names), key=str.casefold))),
+            ).reset_index().rename(columns={
+                "product_name": "Product", "sku": "Model / SKU", "Vendors": "Vendor Count",
+                "Lowest_Price": "Lowest Price", "Highest_Price": "Highest Price",
+                "Vendor_Names": "Vendors",
+            })
+            st.markdown("#### Vendor-wise price comparison")
+            show_table(comparison)
+        record_labels = {
+            int(row.id): f"{row.product_name} · {row.company_name} · {row.sku or 'No model'}"
+            for row in records.itertuples(index=False)
+        }
+        selected_record_id = st.selectbox("Open product details", list(record_labels),
+                                          format_func=record_labels.get, key="catalogue_product_detail")
+        selected_record = records[records.id == selected_record_id].iloc[0]
+        selected_vendor = profile_frame.loc[selected_record.company_key] if selected_record.company_key in profile_frame.index else None
+        st.markdown("#### Product and vendor details")
+        details = {
+            "Product": selected_record.product_name, "Model / SKU": selected_record.sku,
+            "Vendor": selected_record.company_name, "Specification": selected_record.specification,
+            "Category": selected_record.product_category, "Pack size": selected_record.pack_size,
+            "Purchase price": selected_record.price, "MRP": selected_record.mrp,
+            "GST": selected_record.gst, "Last updated": selected_record.extracted_at,
+            "Catalogue": selected_record.source_file,
+        }
+        if selected_vendor is not None:
+            details["Vendor contact"] = selected_vendor.get("contact_person", "")
+            details["Mobile"] = selected_vendor.get("mobile", "")
+            details["Email"] = selected_vendor.get("email", "")
+        show_table(pd.DataFrame([details]))
+        payload = document_bytes(store, int(selected_record.document_id), str(selected_record.document_hash))
+        if payload is not None:
+            st.download_button(
+                "Download source catalogue / price document",
+                payload, str(selected_record.source_file), key=f"download_product_document_{selected_record.id}",
+            )
+
+elif page == "Vendor contacts":
+    st.subheader("Vendor contact list and profiles")
+    st.caption("Vendor profiles are stored against the same company keys used by catalogue documents and product rows. Imports append missing details and place conflicting matches into verification.")
+    metrics = store.vendor_dashboard_counts()
+    metric_rows = [
+        ("Total Vendors", "total_vendors"), ("Verified Vendors", "verified_vendors"),
+        ("New Vendors", "new_vendors"), ("Vendors Without Contact Details", "vendors_without_contact"),
+        ("Vendors Without Products", "vendors_without_products"), ("Duplicate Vendor Alerts", "duplicate_alerts"),
+        ("Unmatched Catalogue Records", "unmatched_catalogue_records"),
+    ]
+    for offset in range(0, len(metric_rows), 4):
+        metric_columns = st.columns(4)
+        for column, (label, key) in zip(metric_columns, metric_rows[offset:offset + 4]):
+            column.metric(label, f"{metrics[key]:,}")
+
+    st.markdown("#### Import existing VENDER CONTACT LIST")
+    contact_upload = st.file_uploader(
+        "Choose VENDER CONTACT LIST.xlsx or a CSV contact list",
+        type=["xlsx", "xls", "csv"],
+        key="vendor_contact_import",
+    )
+    st.caption("Imported records are matched by GSTIN, email, mobile and normalized company name. Original workbook rows are not deleted or changed.")
+    if st.button("Import and sync contact list", key="import_vendor_contacts", disabled=contact_upload is None, type="primary"):
+        try:
+            contact_frame = read_vendor_contacts(contact_upload)
+            imported = store.import_vendor_contacts(contact_frame, contact_upload.name)
+            refresh(
+                f"Contact import complete: {imported['created']} new vendors, "
+                f"{imported['updated']} matched profiles, {imported['review']} records awaiting verification."
+            )
+        except Exception as error:
+            st.error(str(error) if isinstance(error, ValueError) else "Contact list could not be imported. Existing records were retained.")
+
+    with st.expander("Add a vendor manually"):
+        with st.form("create_vendor_profile"):
+            new_company = st.text_input("Company Name", key="new_vendor_company")
+            new_contact = st.text_input("Contact Person", key="new_vendor_contact")
+            new_mobile = st.text_input("Mobile Number", key="new_vendor_mobile")
+            new_email = st.text_input("Email Address", key="new_vendor_email")
+            new_gstin = st.text_input("GSTIN", key="new_vendor_gstin")
+            create_vendor = st.form_submit_button("Create and verify vendor")
+        if create_vendor:
+            if not new_company.strip():
+                st.error("Enter a company name.")
+            else:
+                try:
+                    store.sync_vendor_profile({
+                        "company_name": new_company, "contact_person": new_contact,
+                        "mobile": new_mobile, "email": new_email, "gstin": new_gstin,
+                    }, "Manual vendor creation", verified=True)
+                    refresh("Vendor profile created and linked to the shared vendor master.")
+                except Exception as error:
+                    st.error(str(error) if isinstance(error, ValueError) else "Vendor profile could not be created.")
+
+    st.markdown("#### Vendor profiles")
+    profiles = store.vendor_profiles()
+    if profiles.empty:
+        st.info("No vendor profiles yet. Import the contact workbook or upload a catalogue/price document.")
+    else:
+        show_columns = [
+            "canonical_id", "company_name", "contact_person", "mobile", "whatsapp", "alternate_numbers",
+            "email", "alternate_email", "full_address", "city", "state", "pin_code", "gstin", "website",
+            "vendor_type", "product_categories", "product_count", "catalogue_count",
+            "verification_status", "vendor_status", "profile_updated_at",
+        ]
+        show_table(profiles[show_columns].rename(columns={
+            "canonical_id": "Vendor ID", "company_name": "Company Name", "contact_person": "Contact Person",
+            "mobile": "Mobile", "whatsapp": "WhatsApp", "alternate_numbers": "Alternate Numbers",
+            "email": "Email", "alternate_email": "Alternate Email", "full_address": "Full Address",
+            "city": "City", "state": "State", "pin_code": "PIN Code", "gstin": "GSTIN",
+            "website": "Website", "vendor_type": "Vendor Type", "product_categories": "Product Categories",
+            "product_count": "Products", "catalogue_count": "Catalogues",
+            "verification_status": "Verification", "vendor_status": "Status",
+            "profile_updated_at": "Last Updated",
+        }))
+        st.download_button(
+            "Download synced vendor contact list (CSV)",
+            profiles[show_columns].to_csv(index=False).encode("utf-8-sig"),
+            "VENDER_CONTACT_LIST_SYNCED.csv",
+            "text/csv",
+            key="download_vendor_contacts",
+        )
+
+        st.markdown("#### Review or verify a vendor profile")
+        vendor_labels = dict(zip(profiles.company_key, profiles.company_name))
+        selected_vendor = st.selectbox("Vendor profile", profiles.company_key.tolist(),
+                                       format_func=vendor_labels.get, key="vendor_profile_selection")
+        selected_profile = profiles[profiles.company_key == selected_vendor].iloc[0]
+
+        def profile_text(field: str) -> str:
+            value = selected_profile.get(field, "")
+            return "" if pd.isna(value) else str(value)
+
+        with st.form(f"edit_vendor_profile_{selected_vendor}"):
+            contact_person = st.text_input("Contact Person", profile_text("contact_person"))
+            mobile = st.text_input("Mobile Number", profile_text("mobile"))
+            whatsapp = st.text_input("WhatsApp Number", profile_text("whatsapp"))
+            alternate_numbers = st.text_input("Alternate Numbers", profile_text("alternate_numbers"))
+            email = st.text_input("Email Address", profile_text("email"))
+            alternate_email = st.text_input("Alternate Email", profile_text("alternate_email"))
+            full_address = st.text_area("Full Address", profile_text("full_address"))
+            city = st.text_input("City", profile_text("city"))
+            state = st.text_input("State", profile_text("state"))
+            pin_code = st.text_input("PIN Code", profile_text("pin_code"))
+            gstin = st.text_input("GSTIN", profile_text("gstin"))
+            website = st.text_input("Website", profile_text("website"))
+            vendor_type = st.selectbox(
+                "Manufacturer / Distributor / Dealer / Supplier",
+                ["", "Manufacturer", "Distributor", "Dealer", "Supplier"],
+                index=(["", "Manufacturer", "Distributor", "Dealer", "Supplier"].index(profile_text("vendor_type"))
+                       if profile_text("vendor_type") in {"", "Manufacturer", "Distributor", "Dealer", "Supplier"} else 0),
+            )
+            product_categories = st.text_input("Product Categories", profile_text("product_categories"))
+            vendor_status = st.selectbox(
+                "Vendor Status", ["Active", "Inactive"],
+                index=0 if profile_text("vendor_status") != "Inactive" else 1,
+            )
+            verify_submit = st.form_submit_button("Save and verify these details", type="primary")
+        if verify_submit:
+            try:
+                store.sync_vendor_profile({
+                    "company_name": vendor_labels[selected_vendor],
+                    "contact_person": contact_person, "mobile": mobile, "whatsapp": whatsapp,
+                    "alternate_numbers": alternate_numbers, "email": email, "alternate_email": alternate_email,
+                    "full_address": full_address, "city": city, "state": state, "pin_code": pin_code,
+                    "gstin": gstin, "website": website, "vendor_type": vendor_type,
+                    "product_categories": product_categories,
+                }, "Manual profile verification", verified=True, target_company_key=selected_vendor)
+                store.set_vendor_status(selected_vendor, vendor_status)
+                refresh("Vendor profile saved and verified. Linked product and catalogue records use the same vendor profile.")
+            except Exception as error:
+                st.error(str(error) if isinstance(error, ValueError) else "Vendor profile could not be saved.")
+
+    recent = metrics["recently_updated"]
+    st.markdown("#### Recently updated vendors")
+    if recent:
+        show_table(pd.DataFrame(recent).rename(columns={
+            "company_name": "Company Name", "profile_updated_at": "Last Updated",
+        }))
+    else:
+        st.caption("No vendor contact profiles have been updated yet.")
+
+    contact_queue = store.vendor_match_queue()
+    st.markdown("#### Unmatched / verification queue")
+    if contact_queue.empty:
+        st.success("No vendor contact matches need manual verification.")
+    else:
+        show_table(contact_queue[["detected_name", "candidate_company_key", "source", "reason", "created_at"]].rename(columns={
+            "detected_name": "Detected Name", "candidate_company_key": "Possible Vendor",
+            "source": "Source", "reason": "Reason", "created_at": "Detected At",
+        }))
+        queue_labels = {
+            int(row.id): f"{row.detected_name or 'Name missing'} — {row.reason}"
+            for row in contact_queue.itertuples(index=False)
+        }
+        if profiles.empty:
+            st.info("Create or import a vendor profile before resolving these records.")
+        else:
+            selected_queue = st.selectbox("Select a record to verify", list(queue_labels),
+                                          format_func=queue_labels.get, key="vendor_contact_review_selection")
+            selected_target = st.selectbox("Link to existing vendor", profiles.company_key.tolist(),
+                                           format_func=vendor_labels.get, key="vendor_contact_review_target")
+            if st.button("Confirm match and verify contact details", key="confirm_vendor_contact_match"):
+                try:
+                    store.resolve_vendor_contact_review(int(selected_queue), selected_target)
+                    refresh("Vendor match confirmed and profile synchronized.")
+                except Exception as error:
+                    st.error(str(error) if isinstance(error, ValueError) else "Vendor match could not be verified.")
+
+    st.caption("To add or sync product catalogues, use Upload documents. Rows with a clear Company/Vendor column or company-named worksheet are mapped to that vendor; records without a reliable match remain unmatched.")
+    catalogue_records = store.product_records()
+    unmatched_records = catalogue_records[
+        catalogue_records.company_key.fillna("").eq("")
+        | ~catalogue_records.company_key.isin(profiles.company_key if not profiles.empty else [])
+    ] if not catalogue_records.empty else catalogue_records
+    if not unmatched_records.empty:
+        with st.expander(f"Show {len(unmatched_records):,} unmatched catalogue records"):
+            show_table(unmatched_records[["company_name", "product_name", "sku", "source_file", "source_sheet"]].rename(columns={
+                "company_name": "Vendor", "product_name": "Product", "sku": "Model / SKU",
+                "source_file": "Catalogue", "source_sheet": "Sheet",
+            }))
 
 elif page == "Uploaded ZIPs":
     st.subheader("Uploaded ZIP Files")
@@ -1086,7 +1325,7 @@ else:
     with st.container(border=True):
         st.error("**Permanent delete:** this removes every company, classified document/file, upload-history row, saved backup and every original ZIP in Uploaded ZIP Files. This action cannot be undone.")
         status_before = store.reset_status()
-        active_items = sum(int(status_before.get(k, 0)) for k in ("companies", "documents", "history", "backups", "uploaded_zips", "legacy_documents", "legacy_vendors", "stored_document_files", "stored_zip_files", "other_runtime_files"))
+        active_items = sum(int(status_before.get(k, 0)) for k in ("companies", "vendor_profiles", "vendor_match_queue", "documents", "history", "backups", "uploaded_zips", "legacy_documents", "legacy_vendors", "stored_document_files", "stored_zip_files", "other_runtime_files"))
         c1, c2, c3 = st.columns(3)
         c1.metric("Companies to delete", int(status_before.get("companies", 0)))
         c2.metric("Documents to delete", int(status_before.get("documents", 0)))

@@ -3,8 +3,9 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 from typing import Callable
 import pandas as pd
-from vendor_core import ArchiveLimits, classify, discover_folder_companies, iter_uploads, company_key, clean_company, upload_stream
+from vendor_core import ArchiveLimits, Decision, classify, discover_folder_companies, iter_uploads, company_key, clean_company, upload_stream
 from catalogue_extraction import extract_records
+from vendor_contacts import extract_vendor_details
 
 @dataclass
 class ImportResult:
@@ -48,16 +49,34 @@ def import_documents(store, uploads, forced_company: str = "", read_pdf_text: bo
                     if progress:
                         progress(result.processed_files, path)
                     try:
+                        contact_details = extract_vendor_details(path, content)
                         decision = classify(path, names, content, forced_company, read_pdf_text)
+                        if not decision.company_name and contact_details.get("company_name"):
+                            extracted_name = clean_company(contact_details["company_name"])
+                            decision = Decision(
+                                extracted_name, decision.document_types, "Content company label",
+                                "Company identified from a labelled contact field in the document.",
+                                decision.handover,
+                            )
                         if decision.company_name is None:
                             store.add_review_item("", source=source, record=path, evidence=decision.reason)
                         added = store.save_document(path, content, decision, source)
                         document_id = store.document_id_for(path, content, decision.company_name or "")
                         if document_id is not None:
+                            if contact_details:
+                                store.sync_vendor_profile(
+                                    {"company_name": decision.company_name or "", **contact_details},
+                                    f"Catalogue upload: {path}",
+                                )
                             kind, records = extract_records(path, content)
                             if kind:
                                 store.add_document_types(document_id, ["Price" if kind == "price" else "Catalogue"])
                             store.save_product_records(document_id, records)
+                            for product_record in records:
+                                row_vendor = clean_company(str(product_record.get("vendor_name") or ""))
+                                if row_vendor:
+                                    detected.add(row_vendor)
+                                    archive_detected.add(row_vendor)
                         result.saved_files += int(added)
                         result.duplicate_files += int(not added)
                         result.review_files += int(added and decision.needs_review)
@@ -93,7 +112,11 @@ def import_documents(store, uploads, forced_company: str = "", read_pdf_text: bo
     except Exception as error:
         result.issues.append({"File": "Batch", "Reason": f"Stopped: {str(error) if isinstance(error, ValueError) else type(error).__name__}. Saved records are retained; retry the upload."})
     result.issues.extend(limits.skipped)
-    result.company_names = sorted({company_key(n): clean_company(n) for n in detected}.values(), key=str.casefold)
+    canonical_names = store.matching_companies()
+    result.company_names = sorted({
+        company_key(canonical_names.get(n, n)): clean_company(canonical_names.get(n, n))
+        for n in detected
+    }.values(), key=str.casefold)
     result.detected_companies = len(result.company_names)
     saved_vendors = store.vendors()
     saved_documents = store.documents()
