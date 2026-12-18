@@ -6,7 +6,7 @@ idempotent. Cloud bytes are stored in PostgreSQL, not Streamlit's temporary disk
 from __future__ import annotations
 
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from difflib import SequenceMatcher
 from pathlib import Path
 from io import BytesIO
@@ -141,6 +141,8 @@ class Store:
                 UNIQUE(document_id, record_hash))""")
             self._ensure_product_columns(db)
             db.execute("CREATE INDEX IF NOT EXISTS vdd_products_search ON vdd_product_records(product_name, sku)")
+            db.execute("CREATE INDEX IF NOT EXISTS vdd_products_company ON vdd_product_records(company_key)")
+            db.execute("CREATE INDEX IF NOT EXISTS vdd_products_name_lower ON vdd_product_records(lower(product_name))")
             db.execute(f"""CREATE TABLE IF NOT EXISTS vdd_upload_archives (
                 id TEXT PRIMARY KEY, file_hash TEXT UNIQUE NOT NULL, filename TEXT NOT NULL,
                 first_uploaded_at TEXT NOT NULL, last_uploaded_at TEXT NOT NULL, upload_count INTEGER NOT NULL DEFAULT 1,
@@ -522,30 +524,34 @@ class Store:
                                            "details_json", "reason", "status", "created_at", "decision"])
 
     def vendor_dashboard_counts(self) -> dict:
-        profiles = self.vendor_profiles()
-        queue = self.vendor_match_queue()
-        products = self.product_records()
-        contact_columns = ["contact_person", "mobile", "email"]
-        if profiles.empty:
-            without_contact = without_products = verified = new = 0
-        else:
-            without_contact = int(profiles[contact_columns].fillna("").eq("").all(axis=1).sum())
-            without_products = int((profiles.product_count == 0).sum())
-            verified = int((profiles.verification_status == "Verified").sum())
-            cutoff = datetime.now(timezone.utc).timestamp() - 30 * 24 * 60 * 60
-            new = sum(
-                1 for value in profiles.created_at
-                if value and datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp() >= cutoff
-            )
-        unmatched = int((products.company_key.fillna("").eq("") | ~products.company_key.isin(
-            profiles.company_key if not profiles.empty else [])).sum()) if not products.empty else 0
-        recent = profiles.sort_values("profile_updated_at", ascending=False).head(5) if not profiles.empty else profiles
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=30)).isoformat(timespec="seconds")
+        with self.connection() as db:
+            row = db.execute("""SELECT
+                    (SELECT COUNT(*) FROM vdd_vendors) AS total_vendors,
+                    (SELECT COUNT(*) FROM vdd_vendor_profiles WHERE verification_status='Verified') AS verified_vendors,
+                    (SELECT COUNT(*) FROM vdd_vendors WHERE created_at>=?) AS new_vendors,
+                    (SELECT COUNT(*) FROM vdd_vendors v LEFT JOIN vdd_vendor_profiles p
+                        ON p.company_key=v.company_key WHERE
+                        COALESCE(TRIM(p.contact_person),'')='' AND COALESCE(TRIM(p.mobile),'')=''
+                        AND COALESCE(TRIM(p.email),'')='') AS vendors_without_contact,
+                    (SELECT COUNT(*) FROM vdd_vendors v WHERE NOT EXISTS (
+                        SELECT 1 FROM vdd_product_records r WHERE r.company_key=v.company_key
+                    )) AS vendors_without_products,
+                    (SELECT COUNT(*) FROM vdd_vendor_match_queue WHERE status='Review Required') AS duplicate_alerts,
+                    (SELECT COUNT(*) FROM vdd_product_records r WHERE r.company_key=''
+                        OR NOT EXISTS (SELECT 1 FROM vdd_vendors v WHERE v.company_key=r.company_key)
+                    ) AS unmatched_catalogue_records""", (cutoff,)).fetchone()
+            recent = [dict(item) for item in db.execute("""SELECT v.company_name,
+                    p.updated_at AS profile_updated_at FROM vdd_vendors v
+                    JOIN vdd_vendor_profiles p ON p.company_key=v.company_key
+                    ORDER BY p.updated_at DESC LIMIT 5""").fetchall()]
         return {
-            "total_vendors": len(profiles), "verified_vendors": verified, "new_vendors": new,
-            "vendors_without_contact": without_contact, "vendors_without_products": without_products,
-            "duplicate_alerts": len(queue), "unmatched_catalogue_records": unmatched,
-            "recently_updated": recent[["company_name", "profile_updated_at"]].to_dict("records")
-                if not recent.empty else [],
+            "total_vendors": int(row["total_vendors"]), "verified_vendors": int(row["verified_vendors"]),
+            "new_vendors": int(row["new_vendors"]), "vendors_without_contact": int(row["vendors_without_contact"]),
+            "vendors_without_products": int(row["vendors_without_products"]),
+            "duplicate_alerts": int(row["duplicate_alerts"]),
+            "unmatched_catalogue_records": int(row["unmatched_catalogue_records"]),
+            "recently_updated": recent,
         }
 
     def set_vendor_status(self, company_key_value: str, status: str) -> None:
@@ -940,22 +946,51 @@ class Store:
                 db.execute("UPDATE vdd_documents SET types_json=?,method='Content extraction',reason=? WHERE id=?",
                            (json.dumps(merged), "Catalogue/price-list classification from filename and extracted content.", int(document_id)))
 
-    def product_records(self, query: str = "", record_type: str = "") -> pd.DataFrame:
-        sql = """SELECT p.*, COALESCE(NULLIF(p.source_file, ''), d.filename) AS source_file,
-            d.file_hash AS document_hash
-            FROM vdd_product_records p
-            LEFT JOIN vdd_documents d ON d.id=p.document_id"""
+    @staticmethod
+    def _product_search_conditions(query: str, record_type: str) -> tuple[list[str], list]:
         clauses, params = [], []
         if query.strip():
             clauses.append("(lower(p.product_name) LIKE ? OR lower(p.sku) LIKE ? OR lower(p.description) LIKE ? OR lower(p.company_name) LIKE ?)")
             term = f"%{query.casefold().strip()}%"
             params.extend([term, term, term, term])
         if record_type:
-            clauses.append("record_type=?")
+            clauses.append("p.record_type=?")
             params.append(record_type)
+        return clauses, params
+
+    def product_record_count(self, query: str = "", record_type: str = "") -> int:
+        clauses, params = self._product_search_conditions(query, record_type)
+        sql = "SELECT COUNT(*) AS n FROM vdd_product_records p"
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        with self.connection() as db:
+            return int(db.execute(sql, params).fetchone()["n"])
+
+    def product_vendor_prices(self, product_name: str) -> pd.DataFrame:
+        sql = """SELECT company_name,sku,price,mrp,gst,source_file,extracted_at
+            FROM vdd_product_records WHERE lower(product_name)=lower(?) AND price IS NOT NULL
+            ORDER BY price,lower(company_name),id LIMIT 500"""
+        with self.connection() as db:
+            rows = [dict(row) for row in db.execute(sql, (product_name.strip(),)).fetchall()]
+        return pd.DataFrame(rows, columns=[
+            "company_name", "sku", "price", "mrp", "gst", "source_file", "extracted_at",
+        ])
+
+    def product_records(self, query: str = "", record_type: str = "", *,
+                        limit: int | None = None, offset: int = 0) -> pd.DataFrame:
+        if limit is not None and (limit < 1 or offset < 0):
+            raise ValueError("Page size must be positive and offset must be non-negative.")
+        sql = """SELECT p.*, COALESCE(NULLIF(p.source_file, ''), d.filename) AS source_file,
+            d.file_hash AS document_hash
+            FROM vdd_product_records p
+            LEFT JOIN vdd_documents d ON d.id=p.document_id"""
+        clauses, params = self._product_search_conditions(query, record_type)
         if clauses:
             sql += " WHERE " + " AND ".join(clauses)
         sql += " ORDER BY lower(p.company_name), lower(p.product_name), p.id"
+        if limit is not None:
+            sql += " LIMIT ? OFFSET ?"
+            params.extend([int(limit), int(offset)])
         with self.connection() as db:
             rows = [dict(row) for row in db.execute(sql, params).fetchall()]
         return pd.DataFrame(rows, columns=PRODUCT_COLUMNS)
@@ -970,10 +1005,16 @@ class Store:
                     (SELECT COUNT(*) FROM vdd_product_records) AS products,
                     (SELECT COALESCE(MAX(uploaded_at), '') FROM vdd_documents) AS latest_document,
                     (SELECT COALESCE(MAX(extracted_at), '') FROM vdd_product_records) AS latest_product,
-                    (SELECT COALESCE(MAX(updated_at), '') FROM vdd_vendor_profiles) AS latest_vendor_profile
+                    (SELECT COALESCE(MAX(updated_at), '') FROM vdd_vendor_profiles) AS latest_vendor_profile,
+                    (SELECT COUNT(*) FROM vdd_audit) AS audit_events,
+                    (SELECT COALESCE(MAX(event_at), '') FROM vdd_audit) AS latest_audit,
+                    (SELECT COUNT(*) FROM vdd_review_queue) AS review_items,
+                    (SELECT COUNT(*) FROM vdd_vendor_match_queue) AS vendor_match_items,
+                    (SELECT COUNT(*) FROM vdd_upload_archives) AS upload_archives
             """).fetchone()
         return tuple(row[key] for key in (
             "vendors", "documents", "products", "latest_document", "latest_product", "latest_vendor_profile",
+            "audit_events", "latest_audit", "review_items", "vendor_match_items", "upload_archives",
         ))
 
     def backfill_product_records(self) -> int:

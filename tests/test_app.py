@@ -89,7 +89,7 @@ def test_catalogue_page_displays_vendor_comparison_and_source_document(tmp_path)
 
     assert not at.exception
     assert at.selectbox(key="catalogue_product_detail").options
-    assert any("Vendor-wise price comparison" in item.value for item in at.markdown)
+    assert any("Vendor-wise prices" in item.value for item in at.markdown)
 
 
 def test_password_gate_and_empty_state(tmp_path):

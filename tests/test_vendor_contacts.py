@@ -80,6 +80,20 @@ def test_company_wise_catalogue_rows_map_to_individual_vendors(tmp_path):
     assert store.vendor_dashboard_counts()["vendors_without_products"] == 0
 
 
+def test_vendor_dashboard_counts_new_profiles_created_in_last_30_days(tmp_path):
+    store = Store(tmp_path)
+    store.sync_vendor_profile({"company_name": "Recent Medical"}, "Catalogue extraction")
+    store.sync_vendor_profile({"company_name": "Old Medical"}, "Catalogue extraction")
+
+    with store.connection() as db:
+        db.execute(
+            "UPDATE vdd_vendors SET created_at=? WHERE company_name=?",
+            ("2000-01-01T00:00:00+00:00", "Old Medical"),
+        )
+
+    assert store.vendor_dashboard_counts()["new_vendors"] == 1
+
+
 def test_document_review_does_not_replace_row_level_vendor_mapping(tmp_path):
     store = Store(tmp_path)
     payload = b"multi vendor catalogue"

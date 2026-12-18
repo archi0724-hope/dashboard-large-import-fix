@@ -6,6 +6,7 @@ A Streamlit dashboard for importing vendor document ZIP files, building document
 
 - Import vendor documents from a local ZIP file or a public Google Drive ZIP link.
 - Validate ZIP size, file count, nesting, compression ratio, and file types before import.
+- Cache dashboard snapshots by database revision and paginate catalogue searches to keep large workspaces responsive.
 - Detect vendors and document categories automatically.
 - Sync imported vendor contacts into database-backed profiles with conservative name, email, mobile and GSTIN matching.
 - Extract catalogue vendor identifiers, map company-wise product rows, compare vendor prices and review ambiguous matches.

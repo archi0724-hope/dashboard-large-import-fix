@@ -127,6 +127,25 @@ except Exception as error:
     st.error("Storage could not be opened. Check the data folder or your private database settings. No documents were loaded.")
     st.stop()
 
+
+@st.cache_data(show_spinner=False, ttl=30, max_entries=4)
+def dashboard_snapshot(_store: Store, store_key: str, signature: tuple):
+    """Cache large dashboard frames until the database revision changes."""
+    return (
+        _store.vendors(),
+        _store.documents(),
+        _store.upload_archives(),
+        _store.aliases(),
+        _store.review_queue(),
+    )
+
+
+def store_cache_key(store: Store) -> str:
+    if store.cloud:
+        return hashlib.sha256(store.database_url.encode("utf-8")).hexdigest()
+    return str(store.db_path)
+
+
 HAS_ARROW = importlib.util.find_spec("pyarrow") is not None
 
 
@@ -598,6 +617,7 @@ def open_data_reset():
 
 
 def refresh(message: str):
+    dashboard_snapshot.clear()
     st.session_state["view_cleared"] = False
     st.session_state["notice"] = message
     for key in list(st.session_state):
@@ -615,6 +635,7 @@ def execute_delete_all_data():
         return
     try:
         store.reset_data("RESET HISTORY")
+        dashboard_snapshot.clear()
         status = store.reset_status()
         if not status.get("clean", False):
             raise RuntimeError("Some dashboard data is still present after reset.")
@@ -641,11 +662,9 @@ if st.session_state.pop("reset_completed", False):
 # Apply requested navigation before the sidebar widgets are instantiated.
 pending_page = st.session_state.pop("pending_page", None)
 
-vendors = store.vendors()
-documents = store.documents()
-upload_archives = store.upload_archives()
-aliases = store.aliases()
-review_queue = store.review_queue()
+vendors, documents, upload_archives, aliases, review_queue = dashboard_snapshot(
+    store, store_cache_key(store), store.search_index_signature()
+)
 checklist = build_checklist(vendors, documents)
 counts = dashboard_counts(vendors, documents)
 view_cleared = bool(st.session_state.get("view_cleared", False))
@@ -964,10 +983,33 @@ elif page == "Catalogue & prices":
         st.caption("The Excel file is ready. Downloading it does not change the checklist, stored documents, or backups.")
     else:
         st.caption("Prepare the Excel file only when you need it. This keeps the dashboard fast to open.")
-    search = st.text_input("Search products, SKUs, descriptions or vendors", key="product_search")
-    record_type = st.selectbox("Record type", ["All", "catalogue", "price"], key="product_record_type")
-    records = store.product_records(search, "" if record_type == "All" else record_type)
-    st.metric("Extracted records", f"{len(records):,}")
+    with st.form("catalogue_search_form", border=False):
+        search = st.text_input(
+            "Search products, SKUs, descriptions or vendors",
+            key="product_search",
+        )
+        record_type = st.selectbox("Record type", ["All", "catalogue", "price"], key="product_record_type")
+        st.form_submit_button("Apply catalogue filters", icon=":material/search:")
+    record_kind = "" if record_type == "All" else record_type
+    filter_key = (search.strip().casefold(), record_kind)
+    if st.session_state.get("catalogue_page_filter") != filter_key:
+        st.session_state["catalogue_page_filter"] = filter_key
+        st.session_state["catalogue_page"] = 1
+    total_records = store.product_record_count(search, record_kind)
+    page_size = 200
+    page_count = max(1, (total_records + page_size - 1) // page_size)
+    st.session_state["catalogue_page"] = min(st.session_state.get("catalogue_page", 1), page_count)
+    page_number = int(st.number_input(
+        "Page", min_value=1, max_value=page_count, step=1, key="catalogue_page",
+    ))
+    offset = (page_number - 1) * page_size
+    records = store.product_records(search, record_kind, limit=page_size, offset=offset)
+    st.metric("Extracted records", f"{total_records:,}")
+    if total_records:
+        st.caption(
+            f"Showing {offset + 1:,}–{offset + len(records):,} of {total_records:,} matching records. "
+            "Search covers the full catalogue; use Excel export for all matching details."
+        )
     if records.empty:
         st.info("No extracted catalogue or price rows match this search yet.")
     else:
@@ -990,21 +1032,6 @@ elif page == "Catalogue & prices":
             "vendor_mobile": "Vendor mobile", "vendor_email": "Vendor email", "extracted_at": "Last price update",
         })
         show_table(display)
-        priced = records[pd.to_numeric(records.price, errors="coerce").notna()].copy()
-        if not priced.empty:
-            priced["price"] = pd.to_numeric(priced.price, errors="coerce")
-            comparison = priced.groupby(["product_name", "sku"], dropna=False).agg(
-                Vendors=("company_name", "nunique"),
-                Lowest_Price=("price", "min"),
-                Highest_Price=("price", "max"),
-                Vendor_Names=("company_name", lambda names: ", ".join(sorted(set(names), key=str.casefold))),
-            ).reset_index().rename(columns={
-                "product_name": "Product", "sku": "Model / SKU", "Vendors": "Vendor Count",
-                "Lowest_Price": "Lowest Price", "Highest_Price": "Highest Price",
-                "Vendor_Names": "Vendors",
-            })
-            st.markdown("#### Vendor-wise price comparison")
-            show_table(comparison)
         record_labels = {
             int(row.id): f"{row.product_name} · {row.company_name} · {row.sku or 'No model'}"
             for row in records.itertuples(index=False)
@@ -1012,6 +1039,16 @@ elif page == "Catalogue & prices":
         selected_record_id = st.selectbox("Open product details", list(record_labels),
                                           format_func=record_labels.get, key="catalogue_product_detail")
         selected_record = records[records.id == selected_record_id].iloc[0]
+        price_comparison = store.product_vendor_prices(str(selected_record.product_name))
+        st.markdown(f"#### Vendor-wise prices: {selected_record.product_name}")
+        if price_comparison.empty:
+            st.caption("No vendor price comparison is available for this product yet.")
+        else:
+            show_table(price_comparison.rename(columns={
+                "company_name": "Vendor", "sku": "Model / SKU", "price": "Price",
+                "mrp": "MRP", "gst": "GST", "source_file": "Catalogue",
+                "extracted_at": "Last Updated",
+            }))
         selected_vendor = profile_frame.loc[selected_record.company_key] if selected_record.company_key in profile_frame.index else None
         st.markdown("#### Product and vendor details")
         details = {

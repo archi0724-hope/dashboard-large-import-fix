@@ -5,6 +5,7 @@ import pandas as pd
 from catalogue_extraction import extract_records
 from import_service import import_documents
 from storage import Store
+from vendor_core import classify
 
 
 class Upload:
@@ -98,6 +99,26 @@ def test_import_company_wise_workbook_maps_each_row_to_its_vendor(tmp_path):
     assert set(records.company_name) == {"Alpha Medical", "Beta Devices"}
     assert set(store.vendors().company_name) == {"Alpha Medical", "Beta Devices"}
     assert result.detected_companies == 2
+
+
+def test_catalogue_page_queries_support_exact_totals_and_bounded_rows(tmp_path):
+    store = Store(tmp_path)
+    payload = b"paged catalogue"
+    store.save_document(
+        "Alpha Medical/price-list.xlsx", payload,
+        classify("Alpha Medical/price-list.xlsx"),
+    )
+    document_id = store.document_id_for("Alpha Medical/price-list.xlsx", payload)
+    store.save_product_records(document_id, [
+        {"product_name": f"Product {index}", "record_type": "price", "price": index}
+        for index in range(5)
+    ])
+
+    assert store.product_record_count(record_type="price") == 5
+    page = store.product_records(record_type="price", limit=2, offset=2)
+    assert len(page) == 2
+    assert set(page.product_name) == {"Product 2", "Product 3"}
+    assert store.product_records(record_type="catalogue", limit=2).empty
 
 
 def test_same_document_is_not_stored_twice_when_vendor_assignment_changes(tmp_path):
